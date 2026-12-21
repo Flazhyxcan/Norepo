@@ -1,0 +1,351 @@
+# ==============================================================================
+# nimbusrdp-runner — Hardened Windows RDP Workflow (FreeFRP Tunnel)
+# ------------------------------------------------------------------------------
+# Prinsip keamanan:
+#   1. Trigger HANYA workflow_dispatch (bukan push / pull_request / issue_comment).
+#   2. Guard anti-fork: job hanya jalan di repository resmi pemilik.
+#   3. Verifikasi HMAC-SHA256 + timestamp (DISPATCH_SECRET) wajib lolos sebelum
+#      langkah RDP / pembuatan user / tunnel dijalankan.
+#   4. Semua token & secret berasal dari GitHub Secrets (tanpa hardcode secret).
+#   5. Password sementara disamarkan dengan ::add-mask:: dan tidak pernah di-echo.
+#   6. Semua callback ke backend ditandatangani HMAC-SHA256 + timestamp (anti-replay).
+#   7. Tidak memakai third-party GitHub Actions (seluruh langkah native pwsh).
+#      Jika suatu saat menambah action eksternal, WAJIB di-pin ke full commit SHA.
+#
+# GitHub Secrets (Repository -> Settings -> Secrets and variables -> Actions):
+#   - DISPATCH_SECRET        : Secret HMAC untuk memverifikasi dispatch dari backend
+#   - NIMBUS_WEBHOOK_URL     : URL HTTPS callback backend (/api/rdp/webhook)
+#   - NIMBUS_WEBHOOK_SECRET  : Secret HMAC untuk menandatangani callback ke backend
+#   - FREEFRP_SERVER_ADDR    : (Opsional) Override host FreeFRP
+#   - FREEFRP_SERVER_PORT    : (Opsional) Override port FreeFRP
+#   - FREEFRP_TOKEN          : (Opsional) Override auth token FreeFRP
+#   - FREEFRP_VERSION        : (Opsional) Override versi frpc
+# ==============================================================================
+
+name: NimbusRDP Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_id:
+        description: 'ID sesi unik dari backend NimbusRDP'
+        required: true
+        type: string
+      os_runner:
+        description: 'Versi runner Windows GitHub Actions'
+        required: true
+        default: 'windows-2022'
+        type: choice
+        options:
+          - windows-2022
+          - windows-2025
+          - windows-2019
+      duration_minutes:
+        description: 'Durasi sesi dalam menit (30 - 300)'
+        required: true
+        default: '120'
+        type: string
+      remote_port:
+        description: 'Port publik FreeFRP (10000 - 60000)'
+        required: true
+        type: string
+      rdp_username:
+        description: 'Username Windows sementara (acak)'
+        required: true
+        type: string
+      rdp_password:
+        description: 'Password Windows sementara (acak)'
+        required: true
+        type: string
+      dispatch_timestamp:
+        description: 'Unix epoch detik saat dispatch dibuat'
+        required: false
+        default: ''
+        type: string
+      dispatch_signature:
+        description: 'Signature HMAC-SHA256 dispatch (sha256=<hex>)'
+        required: false
+        default: ''
+        type: string
+      callback_url:
+        description: 'URL callback webhook opsional (override NIMBUS_WEBHOOK_URL)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nimbusrdp-${{ inputs.session_id }}
+  cancel-in-progress: false
+
+jobs:
+  windows-rdp:
+    name: Secure Windows RDP (${{ inputs.os_runner }})
+    # Guard anti-fork: Ganti USERNAME jika mengedit manual di GitHub.
+    # (Otomatis diganti saat dipasang melalui tombol Pasang rdp.yml di NimbusRDP.)
+    if: github.repository == 'Flazhyxcan/Norepo'
+    runs-on: ${{ inputs.os_runner }}
+    timeout-minutes: 330
+
+    env:
+      SESSION_ID: ${{ inputs.session_id }}
+      OS_RUNNER: ${{ inputs.os_runner }}
+      DURATION_MINUTES: ${{ inputs.duration_minutes }}
+      REMOTE_PORT: ${{ inputs.remote_port }}
+      RDP_USER: ${{ inputs.rdp_username }}
+      RDP_PASS: ${{ inputs.rdp_password }}
+      DISPATCH_TIMESTAMP: ${{ inputs.dispatch_timestamp }}
+      DISPATCH_SIGNATURE: ${{ inputs.dispatch_signature }}
+      DISPATCH_SECRET: ${{ secrets.DISPATCH_SECRET }}
+      CALLBACK_URL: ${{ inputs.callback_url || secrets.NIMBUS_WEBHOOK_URL }}
+      WEBHOOK_SECRET: ${{ secrets.NIMBUS_WEBHOOK_SECRET }}
+      FRP_SERVER_ADDR: ${{ secrets.FREEFRP_SERVER_ADDR || '140.238.31.98' }}
+      FRP_SERVER_PORT: ${{ secrets.FREEFRP_SERVER_PORT || '8000' }}
+      FRP_TOKEN: ${{ secrets.FREEFRP_TOKEN || 'public.freefrp.com' }}
+      FRP_VERSION: ${{ secrets.FREEFRP_VERSION || '0.68.0' }}
+
+    steps:
+      # Langkah 0: Masking password & validasi input + verifikasi HMAC DISPATCH_SECRET
+      - name: Mask Secrets & Verify HMAC Dispatch Signature
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrEmpty($env:RDP_PASS)) {
+            Write-Output "::add-mask::$($env:RDP_PASS)"
+          }
+          if (-not [string]::IsNullOrEmpty($env:FRP_TOKEN)) {
+            Write-Output "::add-mask::$($env:FRP_TOKEN)"
+          }
+
+          # Validasi format input dasar untuk mencegah injection
+          if (-not ($env:SESSION_ID -match '^nb_[a-f0-9]{12}$')) {
+            throw "Format session_id tidak valid."
+          }
+          if (-not ($env:RDP_USER -match '^[a-zA-Z0-9_]{4,20}$')) {
+            throw "Format username tidak valid."
+          }
+          $remotePort = [int]$env:REMOTE_PORT
+          if ($remotePort -lt 10000 -or $remotePort -gt 60000) {
+            throw "Remote port di luar rentang yang diizinkan (10000-60000)."
+          }
+          $duration = [int]$env:DURATION_MINUTES
+          if ($duration -lt 30 -or $duration -gt 300) {
+            throw "Durasi sesi harus di antara 30 dan 300 menit."
+          }
+
+          # Verifikasi HMAC-SHA256 (DISPATCH_SECRET) + timestamp anti-replay (toleransi 5 menit)
+          if ([string]::IsNullOrWhiteSpace($env:DISPATCH_SECRET)) {
+            throw "GitHub Secret DISPATCH_SECRET wajib diisi sebelum menjalankan workflow ini."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:DISPATCH_TIMESTAMP) -or [string]::IsNullOrWhiteSpace($env:DISPATCH_SIGNATURE)) {
+            throw "Signature atau timestamp dispatch tidak ditemukan."
+          }
+
+          $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $reqEpoch = [long]$env:DISPATCH_TIMESTAMP
+          if ([Math]::Abs($nowEpoch - $reqEpoch) -gt 300) {
+            throw "Timestamp dispatch kedaluwarsa atau melebihi toleransi 5 menit."
+          }
+
+          $canonical = "$($env:DISPATCH_TIMESTAMP).$($env:SESSION_ID).$($env:OS_RUNNER).$($env:DURATION_MINUTES).$($env:REMOTE_PORT).$($env:RDP_USER)"
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($env:DISPATCH_SECRET))
+          $expectedHex = -join ($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonical)) | ForEach-Object { $_.ToString("x2") })
+          $expectedSig = "sha256=$expectedHex"
+
+          $expectedBytes = [System.Text.Encoding]::UTF8.GetBytes($expectedSig)
+          $actualBytes = [System.Text.Encoding]::UTF8.GetBytes($env:DISPATCH_SIGNATURE)
+          if (
+            $expectedBytes.Length -ne $actualBytes.Length -or
+            -not [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($expectedBytes, $actualBytes)
+          ) {
+            throw "Verifikasi HMAC dispatch gagal."
+          }
+
+          Write-Host "Guard repository, masking secret, dan verifikasi HMAC berhasil."
+
+      # Langkah 1: Callback status Starting (ditandatangani HMAC-SHA256 + timestamp)
+      - name: Notify Backend (Starting)
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CALLBACK_URL) -or [string]::IsNullOrWhiteSpace($env:WEBHOOK_SECRET)) {
+            Write-Host "Webhook belum dikonfigurasi; melewati callback Starting."
+            exit 0
+          }
+          $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
+          $payload = @{
+            sessionId   = $env:SESSION_ID
+            status      = "starting"
+            stepMessage = "Runner Windows aktif. Mengaktifkan RDP dan menyiapkan tunnel..."
+          } | ConvertTo-Json -Compress
+
+          $signingInput = "$ts.$payload"
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($env:WEBHOOK_SECRET))
+          $sigHex = -join ($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($signingInput)) | ForEach-Object { $_.ToString("x2") })
+
+          Invoke-RestMethod -Method Post -Uri $env:CALLBACK_URL `
+            -ContentType "application/json" `
+            -Headers @{
+              "X-Nimbus-Timestamp" = $ts
+              "X-Nimbus-Signature" = "sha256=$sigHex"
+            } `
+            -Body $payload
+
+      # Langkah 2: Aktifkan layanan Remote Desktop (RDP) & Firewall port TCP 3389
+      - name: Enable Remote Desktop & Firewall
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Restart-Service TermService -Force
+          Write-Host "Layanan RDP aktif pada port lokal 3389."
+
+      # Langkah 3: Buat akun Windows Administrator sementara (password sudah di-mask)
+      - name: Create Ephemeral Administrator User
+        shell: pwsh
+        run: |
+          $securePass = ConvertTo-SecureString $env:RDP_PASS -AsPlainText -Force
+          New-LocalUser -Name $env:RDP_USER -Password $securePass -Description "NimbusRDP ephemeral session" -PasswordNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member $env:RDP_USER
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:RDP_USER
+          Write-Host "Akun sementara '$env:RDP_USER' berhasil dibuat."
+
+      # Langkah 4: Unduh frpc resmi & jalankan tunnel TCP ke FreeFRP
+      - name: Download & Start FreeFRP Tunnel
+        shell: pwsh
+        run: |
+          $workDir = Join-Path $env:RUNNER_TEMP "nimbus-frp"
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+          $zipName = "frp_${env:FRP_VERSION}_windows_amd64.zip"
+          $downloadUrl = "https://github.com/fatedier/frp/releases/download/v${env:FRP_VERSION}/$zipName"
+          $zipPath = Join-Path $workDir $zipName
+
+          Write-Host "Mengunduh frpc v$($env:FRP_VERSION)..."
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $workDir -Force
+
+          $frpcExe = Get-ChildItem -Path $workDir -Recurse -Filter "frpc.exe" | Select-Object -First 1
+          if (-not $frpcExe) { throw "frpc.exe tidak ditemukan di dalam arsip." }
+
+          $configPath = Join-Path $workDir "frpc.toml"
+          $toml = @"
+          serverAddr = "$($env:FRP_SERVER_ADDR)"
+          serverPort = $($env:FRP_SERVER_PORT)
+
+          [auth]
+          method = "token"
+          token = "$($env:FRP_TOKEN)"
+
+          [[proxies]]
+          name = "nimbus-rdp-$($env:SESSION_ID)"
+          type = "tcp"
+          localIP = "127.0.0.1"
+          localPort = 3389
+          remotePort = $([int]$env:REMOTE_PORT)
+          "@
+          Set-Content -Path $configPath -Value $toml -Encoding UTF8
+
+          $proc = Start-Process -FilePath $frpcExe.FullName `
+            -ArgumentList "-c", "`"$configPath`"" `
+            -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $workDir "frpc.out.log") `
+            -RedirectStandardError (Join-Path $workDir "frpc.err.log")
+
+          Start-Sleep -Seconds 5
+          if ($proc.HasExited) {
+            throw "frpc berhenti tak terduga. Coba port lain atau cek ketersediaan node FreeFRP."
+          }
+
+          "FRPC_PID=$($proc.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Tunnel FreeFRP aktif menuju 127.0.0.1:3389."
+
+      # Langkah 5: Callback status Ready (HMAC-SHA256 + timestamp)
+      - name: Notify Backend (Ready)
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CALLBACK_URL) -or [string]::IsNullOrWhiteSpace($env:WEBHOOK_SECRET)) {
+            Write-Host "Webhook belum dikonfigurasi; sesi tetap aktif."
+            exit 0
+          }
+          $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
+          $payload = @{
+            sessionId   = $env:SESSION_ID
+            status      = "ready"
+            host        = $env:FRP_SERVER_ADDR
+            port        = [int]$env:REMOTE_PORT
+            username    = $env:RDP_USER
+            password    = $env:RDP_PASS
+            stepMessage = "Tunnel aktif dan desktop Windows siap digunakan."
+          } | ConvertTo-Json -Compress
+
+          $signingInput = "$ts.$payload"
+          $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($env:WEBHOOK_SECRET))
+          $sigHex = -join ($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($signingInput)) | ForEach-Object { $_.ToString("x2") })
+
+          Invoke-RestMethod -Method Post -Uri $env:CALLBACK_URL `
+            -ContentType "application/json" `
+            -Headers @{
+              "X-Nimbus-Timestamp" = $ts
+              "X-Nimbus-Signature" = "sha256=$sigHex"
+            } `
+            -Body $payload
+
+      # Langkah 6: Pertahankan runner tetap aktif selama durasi sesi
+      - name: Keep RDP Session Alive
+        shell: pwsh
+        run: |
+          $minutes = [int]$env:DURATION_MINUTES
+          $endAt = (Get-Date).AddMinutes($minutes)
+          Write-Host "Sesi berakhir otomatis pada $($endAt.ToUniversalTime().ToString('u'))."
+
+          while ((Get-Date) -lt $endAt) {
+            if ($env:FRPC_PID) {
+              $alive = Get-Process -Id ([int]$env:FRPC_PID) -ErrorAction SilentlyContinue
+              if (-not $alive) {
+                throw "Proses tunnel frpc terhenti sebelum durasi selesai."
+              }
+            }
+            Start-Sleep -Seconds 30
+          }
+
+      # Langkah 7: Pembersihan otomatis & callback akhir (HMAC + timestamp)
+      - name: Cleanup & Notify Final Status
+        if: always()
+        shell: pwsh
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          if ($env:FRPC_PID) {
+            Stop-Process -Id ([int]$env:FRPC_PID) -Force -ErrorAction SilentlyContinue
+          }
+          $workDir = Join-Path $env:RUNNER_TEMP "nimbus-frp"
+          if (Test-Path $workDir) {
+            Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:CALLBACK_URL) -and -not [string]::IsNullOrWhiteSpace($env:WEBHOOK_SECRET)) {
+            $ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString()
+            $finalStatus = if ($env:JOB_STATUS -eq 'failure') { 'failed' } else { 'expired' }
+            $payload = @{
+              sessionId   = $env:SESSION_ID
+              status      = $finalStatus
+              stepMessage = if ($finalStatus -eq 'failed') { 'Workflow gagal saat menyiapkan sesi RDP.' } else { 'Batas waktu sesi berakhir dan runner dihentikan.' }
+            } | ConvertTo-Json -Compress
+
+            $signingInput = "$ts.$payload"
+            $hmac = [System.Security.Cryptography.HMACSHA256]::new([System.Text.Encoding]::UTF8.GetBytes($env:WEBHOOK_SECRET))
+            $sigHex = -join ($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($signingInput)) | ForEach-Object { $_.ToString("x2") })
+
+            try {
+              Invoke-RestMethod -Method Post -Uri $env:CALLBACK_URL `
+                -ContentType "application/json" `
+                -Headers @{
+                  "X-Nimbus-Timestamp" = $ts
+                  "X-Nimbus-Signature" = "sha256=$sigHex"
+                } `
+                -Body $payload
+            } catch {
+              Write-Host "Gagal mengirim callback akhir."
+            }
+          }
